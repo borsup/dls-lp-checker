@@ -389,11 +389,12 @@
       This tool cross-checks the <strong>Departure Loading Sheet (DLS)</strong> against the
       <strong>Load Plan PDF (LP)</strong> for cargo flights.
     </p>
-    <p>It verifies three things:</p>
+    <p>It verifies four things:</p>
     <ul>
       <li>ULD number match &amp; its corresponding weight (per LP position)</li>
       <li>ULDs listed in the DLS but absent from the LP</li>
       <li>ULDs found in the LP but not present in the DLS</li>
+      <li>CRT / COL temperature zone segregation on the Main Deck — detects any COL pallet placed in the CRT zone or vice versa (exception: mixed COL+CRT pallets may go in either zone)</li>
     </ul>
     <p style="margin-top:.75rem; font-size:12px;">
       All processing is done locally in your browser. No data is sent to any server.
@@ -526,13 +527,40 @@ async function parseDLS(file) {
     throw new Error('Could not find a weight column adjacent to the ULD column.');
   }
 
-  // Extract ULD → weight pairs
+  // Find SHC column (contains 'COL' or 'CRT' keywords) — search near ULD col
+  let shcCol = null;
+  const SHC_RE = /\b(COL|CRT)\b/i;
+  for (let offset = -6; offset <= 6; offset++) {
+    if (offset === 0) continue;
+    const c = uldCol + offset;
+    if (c < 0 || c >= numCols) continue;
+    let hits = 0;
+    for (const row of raw) {
+      const v = row[c] != null ? String(row[c]).trim() : '';
+      if (SHC_RE.test(v)) hits++;
+    }
+    if (hits >= 1) { shcCol = c; break; }
+  }
+
+  // Extract ULD → { weight, tempZone } pairs
+  // tempZone: 'COL' | 'CRT' | 'BOTH' | null
   const ulds = {};
   for (const row of raw) {
     const uld = row[uldCol] != null ? String(row[uldCol]).trim() : '';
     if (!ULD_RE.test(uld)) continue;
     const wt = parseInt(row[wtCol]);
-    if (!isNaN(wt) && wt >= 100 && wt <= 99999) ulds[uld] = wt;
+    if (!isNaN(wt) && wt >= 100 && wt <= 99999) {
+      let tempZone = null;
+      if (shcCol !== null) {
+        const shc = row[shcCol] != null ? String(row[shcCol]).toUpperCase() : '';
+        const hasCol = /\bCOL\b/.test(shc);
+        const hasCrt = /\bCRT\b/.test(shc);
+        if (hasCol && hasCrt) tempZone = 'BOTH';
+        else if (hasCol) tempZone = 'COL';
+        else if (hasCrt) tempZone = 'CRT';
+      }
+      ulds[uld] = { weight: wt, tempZone };
+    }
   }
   return ulds;
 }
@@ -664,9 +692,75 @@ async function parseLP(file) {
     else if (nums.length) numLines.push({ b, nums });
   }
 
-  // ── Step 3: pair each ULD line with its weight line ──
-  // The weight line is the first num-line that is BELOW the ULD line
-  // and has numbers X-aligned with the ULDs.
+  // ── Step 3a: Extract the loading diagram — map EVERY ULD to its physical position ──
+  // The Load Plan shows a visual diagram of the aircraft: rows of position-code
+  // headers (e.g. "CR DR ER FR GR HR JR KR LR MR PR QR RR SR") with the ULD loaded
+  // at each column printed just below, aligned by X-coordinate. By matching every
+  // ULD token to the nearest position header above it, we recover the EXACT physical
+  // position of every single ULD on the plane — not just the ones carrying an SHC
+  // code — which is what lets us check whether COL/CRT cargo is truly grouped
+  // together on the real plan, rather than just comparing SHC codes between
+  // documents.
+  const ANY_POS_RE = /^(A[12]|B\d|[C-T][LR]?|T|\d{1,2}[PLR]|\d{2}L?)$/;
+  const MD_POS_RE  = /^(A[12]|B\d|[C-T][LR]?|T)$/;
+  const LD_POS_RE  = /^\d{1,2}[PLR]$/;
+  const DGR_ULD_RE = /^[A-Z]{2,3}\d{4,8}[A-Z0-9]{0,3}$/;
+  const BRACKET_RE = /^\[.*\]$/;
+  const PLAIN_NUM_RE = /^\d{3,5}$/;
+  const POS_X_TOL  = 25; // pt — column alignment tolerance, diagram columns are ~47pt apart
+
+  // Find the Y of the DGR header ("DANGEROUS" keyword) — used only as the lower
+  // boundary of the visual diagram area (the DGR text list sits below the diagram).
+  const dangerousItem = finalItems.find(it => it.str === 'DANGEROUS');
+  const dgrStartY = dangerousItem ? dangerousItem.y : null;
+
+  const diagramItems = dgrStartY !== null
+    ? finalItems.filter(it => (yIncDown ? it.y < dgrStartY : it.y > dgrStartY))
+    : finalItems.slice();
+
+  // Group diagram items into lines (4pt Y-bucket, same tolerance used elsewhere)
+  const diagLineMap = {};
+  for (const it of diagramItems) {
+    const bucket = Math.round(it.y / 4) * 4;
+    if (!diagLineMap[bucket]) diagLineMap[bucket] = [];
+    diagLineMap[bucket].push(it);
+  }
+
+  // A line is a "position header row" if, ignoring ULD numbers / [DWC]-style
+  // brackets / plain numbers (weights), every remaining token looks like a
+  // position code (A1, B1, CR, 11P, 45R, T, ...).
+  const headerTokens = []; // { pos, x, y }
+  for (const bucket of Object.keys(diagLineMap)) {
+    const items = diagLineMap[bucket].sort((a, b) => a.x - b.x);
+    const relevant = items.filter(it =>
+      !DGR_ULD_RE.test(it.str) && !BRACKET_RE.test(it.str) && !PLAIN_NUM_RE.test(it.str));
+    if (relevant.length > 0 && relevant.every(it => ANY_POS_RE.test(it.str))) {
+      for (const it of relevant) headerTokens.push({ pos: it.str, x: it.x, y: it.y });
+    }
+  }
+
+  // Match every ULD token in the diagram to its nearest position header
+  // (header must be at or above the ULD's row; closest by X wins).
+  // lpPositions: uldNr → { pos, posType ('MD'|'LD'|'?') }
+  const lpPositions = {};
+  for (const it of diagramItems) {
+    if (!DGR_ULD_RE.test(it.str)) continue;
+    let best = null, bestDx = Infinity, bestDy = Infinity;
+    for (const h of headerTokens) {
+      const headerAbove = yIncDown ? h.y <= it.y + 2 : h.y >= it.y - 2;
+      if (!headerAbove) continue;
+      const dx = Math.abs(h.x - it.x);
+      if (dx > POS_X_TOL) continue;
+      const dy = yIncDown ? (it.y - h.y) : (h.y - it.y);
+      if (dx < bestDx || (dx === bestDx && dy < bestDy)) { best = h; bestDx = dx; bestDy = dy; }
+    }
+    if (best && !lpPositions[it.str]) {
+      const posType = MD_POS_RE.test(best.pos) ? 'MD' : (LD_POS_RE.test(best.pos) ? 'LD' : '?');
+      lpPositions[it.str] = { pos: best.pos, posType };
+    }
+  }
+
+  // ── Step 3b: pair each ULD line with its weight line ──
   const result = {};
   for (const { b: ub, ulds: uulds } of uldLines) {
     if (uulds.every(u => u.xmin < 50)) continue; // skip DGR section (flush-left)
@@ -688,37 +782,192 @@ async function parseLP(file) {
       }
     }
   }
-  return result;
+  return { weights: result, positions: lpPositions };
 }
 
 /* ──────────────────────────────
    CROSS-CHECK LOGIC
 ────────────────────────────── */
-function crossCheck(dlsUlds, lpUlds) {
+function crossCheck(dlsData, lpData) {
+  // dlsData: { uldNr: { weight, tempZone } }
+  // lpData:  { weights: { uldNr: wt }, positions: { uldNr: { pos, posType } } } — pos/posType come
+  //          from the real loading diagram (every ULD on the plane), not just SHC-coded ones.
+  const lpUlds = lpData.weights;
+  const lpPos  = lpData.positions; // uldNr → { pos, posType }
+
   const results = {
-    matched: [],     // { uld, dlsWt, lpWt, wtOk }
+    matched: [],     // { uld, dlsWt, lpWt, wtOk, delta, dlsTempZone, lpPos, lpPosType, tempZoneOk, tempZoneAlert }
     dlsOnly: [],     // ULDs in DLS but not in LP
     lpOnly: [],      // ULDs in LP but not in DLS
+    tempCheck: null, // { hasCheck, mdErrors, ldErrors, totalChecked }
   };
 
-  const dlsKeys = new Set(Object.keys(dlsUlds));
+  const dlsKeys = new Set(Object.keys(dlsData));
   const lpKeys  = new Set(Object.keys(lpUlds));
 
   for (const uld of dlsKeys) {
+    const dlsEntry = dlsData[uld];
+    const dlsWt    = dlsEntry.weight;
+    const dlsTz    = dlsEntry.tempZone; // 'COL'|'CRT'|'BOTH'|null
     if (lpKeys.has(uld)) {
-      const dlsWt = dlsUlds[uld];
-      const lpWt  = lpUlds[uld];
-      results.matched.push({ uld, dlsWt, lpWt, wtOk: dlsWt === lpWt, delta: lpWt - dlsWt });
+      const lpWt      = lpUlds[uld];
+      const posInfo   = lpPos[uld] || null;
+      const pos       = posInfo ? posInfo.pos : null;
+      const posType   = posInfo ? posInfo.posType : null;  // 'MD'|'LD'|'?'
+      results.matched.push({
+        uld, dlsWt, lpWt, wtOk: dlsWt === lpWt, delta: lpWt - dlsWt,
+        dlsTempZone: dlsTz, lpPos: pos, lpPosType: posType,
+        tempZoneOk: null, tempZoneAlert: null
+      });
     } else {
-      results.dlsOnly.push({ uld, dlsWt: dlsUlds[uld] });
+      results.dlsOnly.push({ uld, dlsWt, dlsTempZone: dlsTz });
     }
   }
 
   for (const uld of lpKeys) {
     if (!dlsKeys.has(uld)) {
-      results.lpOnly.push({ uld, lpWt: lpUlds[uld] });
+      const posInfo = lpPos[uld] || null;
+      results.lpOnly.push({
+        uld, lpWt: lpUlds[uld],
+        lpPos: posInfo ? posInfo.pos : null,
+        lpPosType: posInfo ? posInfo.posType : null
+      });
     }
   }
+
+  // ── Temperature zone ADJACENCY check (physical placement on the plan) ──
+  // This looks at the real loading diagram and checks, for every COL or CRT
+  // pallet, whether a pallet of the OPPOSITE temperature sits right next to
+  // it. Ordinary cargo (no COL/CRT code) is ignored entirely — it never
+  // triggers a warning and never blocks one. A pallet carrying BOTH COL and
+  // CRT cargo is exempt (can sit anywhere) per the stated exception.
+  //
+  // Main Deck: positions are organised in FWD→AFT "rows" with a left/right
+  // pair at most rows (A1/A2, B1, CL/CR, DL/DR, ... SL/SR, T). A pallet is
+  // adjacent to: the other slot in its own row, and every slot in the row
+  // immediately FWD and the row immediately AFT (e.g. ER's neighbours are
+  // EL, DL, DR, FL, FR).
+  //
+  // Lower Deck: the hold is split into two SEALED, INDEPENDENT compartments
+  // that never communicate — FWD (11P→23P) and AFT (31P→42P). Positions
+  // within a compartment form a single FWD→AFT line; a pallet is adjacent
+  // only to its immediate predecessor/successor in that line. The two
+  // compartments are never compared against each other.
+  const MD_ROW_ORDER = ['A','B','C','D','E','F','G','H','J','K','L','M','P','Q','R','S','T'];
+  function mdRowKey(pos) {
+    const p = pos.toUpperCase();
+    if (p === 'A1' || p === 'A2') return 'A';
+    if (p === 'B1') return 'B';
+    if (p === 'T') return 'T';
+    return p[0];
+  }
+  const LD_FWD_ORDER = ['11P','12P','21P','22P','23P'];
+  const LD_AFT_ORDER = ['31P','32P','41P','42P'];
+
+  function isTempCoded(tz) { return tz === 'COL' || tz === 'CRT'; }
+  function opposite(tz) { return tz === 'COL' ? 'CRT' : 'COL'; }
+
+  // Row-based adjacency (Main Deck): same row + previous row + next row.
+  function rowAdjacencyConflicts(rowOrder, itemsByRow) {
+    const seenPairs = new Set();
+    const errors = [];
+    for (let i = 0; i < rowOrder.length; i++) {
+      const thisRow = itemsByRow[rowOrder[i]] || [];
+      if (!thisRow.length) continue;
+      const neighbours = [...thisRow];
+      if (i > 0) neighbours.push(...(itemsByRow[rowOrder[i - 1]] || []));
+      if (i < rowOrder.length - 1) neighbours.push(...(itemsByRow[rowOrder[i + 1]] || []));
+      for (const cur of thisRow) {
+        if (!isTempCoded(cur.tempZone)) continue;
+        for (const nb of neighbours) {
+          if (nb === cur || nb.tempZone !== opposite(cur.tempZone)) continue;
+          const pairKey = [cur.uld, nb.uld].sort().join('|');
+          if (seenPairs.has(pairKey)) continue;
+          seenPairs.add(pairKey);
+          errors.push({
+            uld: cur.uld, pos: cur.pos, tempZone: cur.tempZone,
+            conflictUld: nb.uld, conflictPos: nb.pos, conflictTempZone: nb.tempZone,
+          });
+        }
+      }
+    }
+    return errors;
+  }
+
+  // Linear adjacency (Lower Deck, within one sealed compartment): only the
+  // immediate previous/next position in the fixed physical order counts.
+  function linearAdjacencyConflicts(order, itemByPos) {
+    const seenPairs = new Set();
+    const errors = [];
+    for (let i = 0; i < order.length; i++) {
+      const cur = itemByPos[order[i]];
+      if (!cur || !isTempCoded(cur.tempZone)) continue;
+      for (const j of [i - 1, i + 1]) {
+        if (j < 0 || j >= order.length) continue;
+        const nb = itemByPos[order[j]];
+        if (!nb || nb.tempZone !== opposite(cur.tempZone)) continue;
+        const pairKey = [cur.uld, nb.uld].sort().join('|');
+        if (seenPairs.has(pairKey)) continue;
+        seenPairs.add(pairKey);
+        errors.push({
+          uld: cur.uld, pos: cur.pos, tempZone: cur.tempZone,
+          conflictUld: nb.uld, conflictPos: order[j], conflictTempZone: nb.tempZone,
+        });
+      }
+    }
+    return errors;
+  }
+
+  // Build MD rows and LD compartment maps from every known LP position,
+  // using the DLS's required temp zone where known (null = ordinary cargo).
+  const mdItemsByRow = {};
+  const ldFwdByPos = {}, ldAftByPos = {};
+  let mdTempCount = 0, ldTempCount = 0;
+
+  for (const [uld, posInfo] of Object.entries(lpPos)) {
+    const tempZone = dlsData[uld] ? dlsData[uld].tempZone : null;
+    const item = { uld, pos: posInfo.pos, tempZone };
+    if (posInfo.posType === 'MD') {
+      const rk = mdRowKey(posInfo.pos);
+      if (!mdItemsByRow[rk]) mdItemsByRow[rk] = [];
+      mdItemsByRow[rk].push(item);
+      if (isTempCoded(tempZone)) mdTempCount++;
+    } else if (posInfo.posType === 'LD') {
+      if (LD_FWD_ORDER.includes(posInfo.pos)) { ldFwdByPos[posInfo.pos] = item; if (isTempCoded(tempZone)) ldTempCount++; }
+      else if (LD_AFT_ORDER.includes(posInfo.pos)) { ldAftByPos[posInfo.pos] = item; if (isTempCoded(tempZone)) ldTempCount++; }
+    }
+  }
+
+  const mdErrors = rowAdjacencyConflicts(MD_ROW_ORDER, mdItemsByRow);
+  const ldFwdErrors = linearAdjacencyConflicts(LD_FWD_ORDER, ldFwdByPos);
+  const ldAftErrors = linearAdjacencyConflicts(LD_AFT_ORDER, ldAftByPos);
+  const ldErrors = [...ldFwdErrors.map(e => ({ ...e, compartment: 'FWD' })),
+                     ...ldAftErrors.map(e => ({ ...e, compartment: 'AFT' }))];
+
+  // Mark matched rows for table display / filtering (each ULD on either side
+  // of a conflicting pair gets flagged).
+  const errorByUld = new Map();
+  for (const e of [...mdErrors, ...ldErrors]) {
+    if (!errorByUld.has(e.uld)) errorByUld.set(e.uld, e);
+  }
+
+  for (const m of results.matched) {
+    if (errorByUld.has(m.uld)) {
+      const e = errorByUld.get(m.uld);
+      m.tempZoneOk = false;
+      m.tempZoneAlert = `${e.tempZone} at ${e.pos} is right next to ${e.conflictTempZone} pallet ${e.conflictUld} at ${e.conflictPos}`;
+    } else if (isTempCoded(dlsData[m.uld] ? dlsData[m.uld].tempZone : null)) {
+      m.tempZoneOk = true;
+      m.tempZoneAlert = null;
+    }
+  }
+
+  results.tempCheck = {
+    hasCheck: mdTempCount > 0 || ldTempCount > 0,
+    mdErrors,
+    ldErrors,
+    totalChecked: mdTempCount + ldTempCount,
+  };
 
   return results;
 }
@@ -751,6 +1000,7 @@ function resetAll() {
 ────────────────────────────── */
 let lastResults = null;
 let activeFilter = 'all';
+let activeTempFilter = 'all';
 
 function runCheck() {
   const el = document.getElementById('results');
@@ -761,6 +1011,7 @@ function runCheck() {
     .then(([dls, lp]) => {
       lastResults = crossCheck(dls, lp);
       activeFilter = 'all';
+      activeTempFilter = 'all';
       renderResults(lastResults);
       document.getElementById('btn-run').disabled = false;
     })
@@ -772,18 +1023,84 @@ function runCheck() {
 }
 
 function renderResults(r) {
-  const totalErr = r.matched.filter(m => !m.wtOk).length + r.dlsOnly.length + r.lpOnly.length;
-  const totalOk  = r.matched.filter(m => m.wtOk).length;
-  const total    = r.matched.length + r.dlsOnly.length + r.lpOnly.length;
+  const totalErr    = r.matched.filter(m => !m.wtOk).length + r.dlsOnly.length + r.lpOnly.length;
+  const totalOk     = r.matched.filter(m => m.wtOk).length;
+  const total       = r.matched.length + r.dlsOnly.length + r.lpOnly.length;
+  const tc          = r.tempCheck;
+  const tempErrCnt  = tc && tc.hasCheck ? (tc.mdErrors.length + tc.ldErrors.length) : 0;
+
+  // Temp zone summary card (only if check ran)
+  const tempCard = tc && tc.hasCheck ? `
+      <div class="stat-card ${tempErrCnt > 0 ? 'err' : 'ok'}">
+        <div class="label">${tempErrCnt > 0 ? '✗' : '✓'} Temp zone errors</div>
+        <div class="value">${tempErrCnt}</div>
+      </div>` : '';
 
   let html = `
     <div class="summary-grid">
       <div class="stat-card"><div class="label">Total ULDs checked</div><div class="value">${total}</div></div>
-      <div class="stat-card ok"><div class="label">✓ Fully OK</div><div class="value">${totalOk}</div></div>
+      <div class="stat-card ok"><div class="label">✓ Weight OK</div><div class="value">${totalOk}</div></div>
       <div class="stat-card err"><div class="label">✗ Discrepancies</div><div class="value">${totalErr}</div></div>
       <div class="stat-card warn"><div class="label">⚠ Weight mismatches</div><div class="value">${r.matched.filter(m=>!m.wtOk).length}</div></div>
-    </div>
+      ${tempCard}
+    </div>`;
 
+  // ── Temperature zone section ──
+  if (tc && tc.hasCheck) {
+    const errTable = (errors) => {
+      if (errors.length === 0) return '';
+      return `<table style="width:100%;font-size:12px;border-collapse:collapse;margin-top:.5rem;">
+        <thead><tr>
+          <th style="text-align:left;padding:4px 8px;color:var(--muted);font-weight:600;border-bottom:1px solid var(--border);">Position</th>
+          <th style="text-align:left;padding:4px 8px;color:var(--muted);font-weight:600;border-bottom:1px solid var(--border);">ULD</th>
+          <th style="text-align:left;padding:4px 8px;color:var(--muted);font-weight:600;border-bottom:1px solid var(--border);">Code</th>
+          <th style="text-align:left;padding:4px 8px;color:var(--muted);font-weight:600;border-bottom:1px solid var(--border);"></th>
+          <th style="text-align:left;padding:4px 8px;color:var(--muted);font-weight:600;border-bottom:1px solid var(--border);">Next to</th>
+          <th style="text-align:left;padding:4px 8px;color:var(--muted);font-weight:600;border-bottom:1px solid var(--border);">ULD</th>
+          <th style="text-align:left;padding:4px 8px;color:var(--muted);font-weight:600;border-bottom:1px solid var(--border);">Code</th>
+        </tr></thead>
+        <tbody>
+          ${errors.map(e => `<tr style="background:#1a0808;">
+            <td style="padding:5px 8px;"><span class="pos-badge">${e.pos}</span></td>
+            <td style="padding:5px 8px;" class="mono">${e.uld}</td>
+            <td style="padding:5px 8px;">${tempBadge(e.tempZone)}</td>
+            <td style="padding:5px 8px;color:var(--err);font-weight:700;text-align:center;">⚠</td>
+            <td style="padding:5px 8px;"><span class="pos-badge">${e.conflictPos}</span></td>
+            <td style="padding:5px 8px;" class="mono">${e.conflictUld}</td>
+            <td style="padding:5px 8px;">${tempBadge(e.conflictTempZone)}</td>
+          </tr>`).join('')}
+        </tbody>
+      </table>`;
+    };
+
+    const ldFwdErrs = tc.ldErrors.filter(e => e.compartment === 'FWD');
+    const ldAftErrs = tc.ldErrors.filter(e => e.compartment === 'AFT');
+
+    html += `
+    <div style="background:var(--surface);border:1px solid ${tempErrCnt>0?'var(--err-border)':'var(--ok-border)'};border-radius:var(--radius);padding:1.25rem 1.5rem;margin-bottom:1.5rem;">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:.75rem;">
+        <span style="font-size:1.1rem;">🌡️</span>
+        <strong style="font-size:14px;color:var(--accent);">CRT / COL Adjacency Check</strong>
+        <span style="margin-left:auto;font-size:12px;color:var(--muted);">${tc.totalChecked} temp-controlled ULDs checked</span>
+      </div>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:.75rem;">Checks the actual loading diagram on the LP: is any COL pallet placed right next to a CRT pallet, or vice versa? Ordinary cargo is ignored.</div>
+      ${tempErrCnt === 0
+        ? `<div style="color:var(--ok);font-size:13px;font-weight:600;">✓ No COL pallet is adjacent to a CRT pallet (or vice versa)</div>`
+        : `<div style="color:var(--err);font-size:13px;font-weight:600;margin-bottom:.75rem;">✗ ${tempErrCnt} adjacency conflict${tempErrCnt>1?'s':''} detected — a COL pallet sits right next to a CRT pallet</div>
+           ${tc.mdErrors.length > 0 ? `
+           <div style="font-size:13px;font-weight:600;color:var(--text);margin-bottom:.25rem;">📦 Main Deck (${tc.mdErrors.length} conflict${tc.mdErrors.length>1?'s':''})</div>
+           ${errTable(tc.mdErrors)}` : ''}
+           ${ldFwdErrs.length > 0 ? `
+           <div style="font-size:13px;font-weight:600;color:var(--text);margin:${tc.mdErrors.length>0?'.75rem':0} 0 .25rem;">📦 Lower Deck — FWD compartment (${ldFwdErrs.length} conflict${ldFwdErrs.length>1?'s':''})</div>
+           ${errTable(ldFwdErrs)}` : ''}
+           ${ldAftErrs.length > 0 ? `
+           <div style="font-size:13px;font-weight:600;color:var(--text);margin:.75rem 0 .25rem;">📦 Lower Deck — AFT compartment (${ldAftErrs.length} conflict${ldAftErrs.length>1?'s':''})</div>
+           ${errTable(ldAftErrs)}` : ''}`
+      }
+    </div>`;
+  }
+
+  html += `
     <div class="filter-export">
       <div class="filter-bar" style="margin-bottom:0; flex:1;">
         <span>Filter:</span>
@@ -801,6 +1118,7 @@ function renderResults(r) {
         <thead>
           <tr>
             <th>ULD Number</th>
+            <th>Temp</th>
             <th style="text-align:right;">Weight DLS (kg)</th>
             <th style="text-align:right;">Weight LP (kg)</th>
             <th style="text-align:right;">Δ kg</th>
@@ -828,6 +1146,17 @@ function setFilter(f) {
   renderResults(lastResults);
 }
 
+function tempBadge(tz) {
+  if (!tz) return '<span class="cell-muted">—</span>';
+  const styles = {
+    COL:  'background:#0c1e36;color:#38bdf8;border:1px solid #1d4ed8;',
+    CRT:  'background:#1c1005;color:#f59e0b;border:1px solid #92400e;',
+    BOTH: 'background:#0d1f10;color:#86efac;border:1px solid #15803d;',
+  };
+  const s = styles[tz] || '';
+  return `<span class="badge" style="${s}">${tz}</span>`;
+}
+
 function renderTableBody() {
   const tbody = document.getElementById('result-tbody');
   if (!tbody) return;
@@ -835,13 +1164,13 @@ function renderTableBody() {
   const r = lastResults;
 
   function addSection(label) {
-    rows += `<tr class="section-row"><td colspan="6">${label}</td></tr>`;
+    rows += `<tr class="section-row"><td colspan="7">${label}</td></tr>`;
   }
 
   // Matched
   const matched = r.matched.filter(m => {
-    if (activeFilter === 'err') return !m.wtOk;
-    if (activeFilter === 'ok')  return m.wtOk;
+    if (activeFilter === 'err') return !m.wtOk || m.tempZoneOk === false;
+    if (activeFilter === 'ok')  return m.wtOk && m.tempZoneOk !== false;
     if (activeFilter === 'dls' || activeFilter === 'lp') return false;
     return true;
   });
@@ -849,16 +1178,19 @@ function renderTableBody() {
   if (matched.length && activeFilter !== 'dls' && activeFilter !== 'lp') {
     if (activeFilter === 'all' || activeFilter === 'err') addSection('Matched ULDs — weight comparison');
     matched.forEach(m => {
-      const cls = m.wtOk ? '' : 'row-err';
-      const badge = m.wtOk
-        ? '<span class="badge badge-ok">✓ OK</span>'
-        : '<span class="badge badge-err">✗ Weight mismatch</span>';
+      const hasWtErr   = !m.wtOk;
+      const hasTmpErr  = m.tempZoneOk === false;
+      const cls = hasWtErr || hasTmpErr ? 'row-err' : '';
+      const badge = hasWtErr
+        ? '<span class="badge badge-err">✗ Weight mismatch</span>'
+        : '<span class="badge badge-ok">✓ OK</span>';
       const deltaStr = m.delta === 0 ? '—' : (m.delta > 0 ? '+' + m.delta : String(m.delta));
       const deltaCls = m.delta === 0 ? '' : m.delta > 0 ? 'delta-pos' : 'delta-neg';
       rows += `<tr class="${cls}">
         <td class="mono">${m.uld}</td>
+        <td>${tempBadge(m.dlsTempZone)}</td>
         <td style="text-align:right;">${m.dlsWt}</td>
-        <td style="text-align:right;${!m.wtOk?' color:var(--err);font-weight:600;':''}">${m.lpWt}</td>
+        <td style="text-align:right;${hasWtErr?' color:var(--err);font-weight:600;':''}">${m.lpWt}</td>
         <td style="text-align:right;" class="${deltaCls}">${deltaStr}</td>
         <td>${badge}</td>
         <td style="color:var(--muted);font-size:12px;">DLS + LP</td>
@@ -873,6 +1205,7 @@ function renderTableBody() {
     dlsOnly.forEach(d => {
       rows += `<tr class="row-err">
         <td class="mono">${d.uld}</td>
+        <td>${tempBadge(d.dlsTempZone)}</td>
         <td style="text-align:right;">${d.dlsWt}</td>
         <td style="text-align:right;" class="cell-muted">—</td>
         <td style="text-align:right;" class="cell-muted">—</td>
@@ -889,6 +1222,7 @@ function renderTableBody() {
     lpOnly.forEach(d => {
       rows += `<tr class="row-warn">
         <td class="mono">${d.uld}</td>
+        <td class="cell-muted">—</td>
         <td style="text-align:right;" class="cell-muted">—</td>
         <td style="text-align:right;">${d.lpWt}</td>
         <td style="text-align:right;" class="cell-muted">—</td>
@@ -899,7 +1233,7 @@ function renderTableBody() {
   }
 
   if (!rows.replace(/<tr class="section-row">.*?<\/tr>/gs,'').trim()) {
-    rows = `<tr><td colspan="6" style="text-align:center;padding:2rem;color:var(--muted);">No results match this filter.</td></tr>`;
+    rows = `<tr><td colspan="7" style="text-align:center;padding:2rem;color:var(--muted);">No results match this filter.</td></tr>`;
   }
 
   tbody.innerHTML = rows;
@@ -911,11 +1245,16 @@ function renderTableBody() {
 function exportCSV() {
   if (!lastResults) return;
   const r = lastResults;
-  const lines = [['ULD Number','Weight DLS (kg)','Weight LP (kg)','Delta (kg)','Status','Source']];
-  r.matched.forEach(m => lines.push([m.uld, m.dlsWt, m.lpWt, m.delta, m.wtOk?'OK':'Weight mismatch','DLS + LP']));
-  r.dlsOnly.forEach(d => lines.push([d.uld, d.dlsWt, '', '', 'Missing in LP','DLS only']));
-  r.lpOnly.forEach(d => lines.push([d.uld, '', d.lpWt, '', 'Not in DLS','LP only']));
-  const csv = lines.map(l => l.join(',')).join('\n');
+  const lines = [['ULD Number','Temp (DLS)','Weight DLS (kg)','Weight LP (kg)','Delta (kg)','LP Position','Deck','Status','Source']];
+  r.matched.forEach(m => {
+    const tempStatus = m.tempZoneOk === false ? `ZONE VIOLATION: ${m.tempZoneAlert}` : (m.tempZoneOk === true ? 'Zone OK' : '');
+    const wtStatus = m.wtOk ? 'OK' : 'Weight mismatch';
+    const status = [wtStatus, tempStatus].filter(Boolean).join(' | ');
+    lines.push([m.uld, m.dlsTempZone||'', m.dlsWt, m.lpWt, m.delta, m.lpPos||'', m.lpPosType||'', status, 'DLS + LP']);
+  });
+  r.dlsOnly.forEach(d => lines.push([d.uld, d.dlsTempZone||'', d.dlsWt, '', '', '', '', 'Missing in LP','DLS only']));
+  r.lpOnly.forEach(d => lines.push([d.uld, '', '', d.lpWt, '', d.lpPos||'', d.lpPosType||'', 'Not in DLS','LP only']));
+  const csv = lines.map(l => l.map(v => `"${String(v).replace(/"/g,'""')}"`).join(',')).join('\n');
   const blob = new Blob([csv], { type: 'text/csv' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
